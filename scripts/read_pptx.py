@@ -1,6 +1,7 @@
 """Read slide evidence from an editable PowerPoint package without changing it."""
 
 import argparse
+import hashlib
 import json
 import posixpath
 import sys
@@ -13,6 +14,12 @@ P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 NS = {"p": P, "a": A}
+IMAGE_EXTENSIONS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff",
+    ".webp", ".svg", ".emf", ".wmf", ".heic", ".avif",
+}
+MAX_IMAGE_BYTES = 64 * 1024 * 1024
+MAX_EXPORT_BYTES = 512 * 1024 * 1024
 
 
 def read_xml(package, part):
@@ -149,23 +156,73 @@ def read_slide(package, part, number):
     }
 
 
-def extract(path):
+def save_image(directory, data, suffix):
+    # Never use a path from the archive as a local filename.
+    digest = hashlib.sha256(data).hexdigest()[:20]
+    target = directory / f"image-{digest}{suffix}"
+    try:
+        with target.open("xb") as output:
+            output.write(data)
+    except FileExistsError:
+        if (target.is_symlink() or not target.is_file()
+                or target.stat().st_size != len(data) or target.read_bytes() != data):
+            raise ValueError(f"Refusing to overwrite {target}")
+    return str(target)
+
+
+def export_images(package, slides, directory):
+    """Export original picture parts for review, not cropped slide renderings."""
+    directory.mkdir(parents=True, exist_ok=True)
+    exported = {}
+    remaining = MAX_EXPORT_BYTES
+    for slide in slides:
+        slide["image_files"] = {}
+        if slide["hidden"]:
+            continue
+        for part in slide["embedded_images"]:
+            if part in exported:
+                slide["image_files"][part] = exported[part]
+                continue
+            suffix = posixpath.splitext(part)[1].lower()
+            try:
+                info = package.getinfo(part)
+                if suffix not in IMAGE_EXTENSIONS:
+                    raise ValueError("unsupported image format")
+                if info.file_size > min(remaining, MAX_IMAGE_BYTES):
+                    raise ValueError("image export size limit exceeded")
+                data = package.read(info)
+            except (KeyError, ValueError, BadZipFile, NotImplementedError) as error:
+                print(f"Skipping {part!r}: {error}", file=sys.stderr)
+                continue
+            remaining -= len(data)
+            exported[part] = save_image(directory, data, suffix)
+            slide["image_files"][part] = exported[part]
+
+
+def extract(path, images_dir=None):
     part = "ppt/presentation.xml"
     with ZipFile(path) as package:
         presentation = read_xml(package, part)
         relations = relationships(package, part)
-        return [
+        slides = [
             read_slide(package, related_part(part, relations[slide.attrib[f"{{{R}}}id"]]), number)
             for number, slide in enumerate(presentation.findall("./p:sldIdLst/p:sldId", NS), 1)
         ]
+        if images_dir is not None:
+            export_images(package, slides, Path(images_dir))
+        return slides
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pptx", type=Path)
+    parser.add_argument("--images-dir", type=Path, help=(
+        "Save uncropped originals referenced on visible slides to a working directory "
+        "and include their paths in image_files."
+    ))
     args = parser.parse_args()
     try:
-        slides = extract(args.pptx)
+        slides = extract(args.pptx, args.images_dir)
     except (BadZipFile, ET.ParseError, OSError, KeyError, ValueError) as error:
         parser.exit(1, f"Cannot extract slides: {error}\n")
     if not slides:
